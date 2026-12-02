@@ -35,7 +35,13 @@ body:has(.offline-banner.show){padding-top:29px;transition:padding-top .3s;}
 .loading-screen{position:fixed;inset:0;z-index:9999;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;overflow:hidden;transition:opacity .4s ease;}
 .loading-screen.hidden{opacity:0;pointer-events:none;}
 .loading-screen.gone{display:none;}
-.splash-bg{position:absolute;inset:0;background:url('./splash.jpg') center center / cover no-repeat;}
+.splash-bg{position:absolute;inset:0;background:url('./splash.jpg') center center / contain no-repeat;}
+/* Caricamenti successivi al primo: niente immagine, overlay scuro leggero con spinner centrato */
+.loading-screen.plain{background:rgba(6,6,8,.92);justify-content:center;}
+.loading-screen.plain .splash-bg{display:none;}
+.loading-screen.plain .splash-footer{padding:0;}
+.loading-screen.plain .loader{border-color:rgba(0,229,255,.25);border-top-color:var(--cyan);}
+.loading-screen.plain .loading-text{color:var(--dim);}
 .splash-footer{position:relative;z-index:2;width:100%;padding:0 0 52px;display:flex;flex-direction:column;align-items:center;gap:14px;}
 .loader{width:34px;height:34px;border:3px solid rgba(30,100,220,0.25);border-top-color:#1e64dc;border-radius:50%;animation:spin 0.85s linear infinite;}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -3202,13 +3208,16 @@ function toast(msg){
   const el=document.getElementById('toast'); el.textContent=msg; el.classList.add('show');
   clearTimeout(toastT); toastT=setTimeout(()=>el.classList.remove('show'),2400);
 }
+let bootSplashDone = false; // dopo il primo caricamento, i successivi non mostrano più l'immagine
 function showLoading(txt=''){
   const el=document.getElementById('loadingScreen');
+  if(bootSplashDone) el.classList.add('plain');
   document.getElementById('loadingText').textContent=txt||'CARICAMENTO...';
   el.classList.remove('hidden','gone');
 }
 function hideLoading(){
   const el=document.getElementById('loadingScreen');
+  bootSplashDone = true;
   el.classList.add('hidden');
   setTimeout(()=>el.classList.add('gone'), 450);
 }

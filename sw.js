@@ -1,9 +1,9 @@
 /* ═══════════════════════════════════════
    Service Worker — Rilevazioni PWA
-   v9 — Banner offline non copre più i comandi
+   v10 — Splash solo al primo avvio, centrato
 ═══════════════════════════════════════ */
 
-const CACHE = 'rilevazioni-v9';
+const CACHE = 'rilevazioni-v10';
 
 // File locali da pre-cachare all'installazione
 const LOCAL_ASSETS = [
