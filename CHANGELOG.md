@@ -49,3 +49,17 @@ Formato: `[vX] Data — Descrizione`
 - Banner arancione visibile quando non c'è connessione
 - Coda offline: le timbrature vengono salvate localmente e 
   sincronizzate automaticamente al rientro in rete
+
+## [v7] — 2026-12-03
+**App** (`index_mobile.html`, `sw.js` → cache v11)
+- Fix doppioni con segnale debole: ogni rilevazione ha un id creato sul telefono,
+  il reinvio di una timbratura già arrivata non crea più una seconda riga
+- Fix doppioni da sincronizzazioni parallele: una sola sincronizzazione alla volta
+  (prima ogni evento "online" ne lanciava una)
+- Fix rilevazioni perse: la coda non viene più sovrascritta a fine sincronizzazione,
+  le timbrature fatte nel frattempo restano salve
+- Fix rilevazioni bloccate in coda: gli id provvisori di sessioni/processi creati
+  offline vengono ricordati tra una sincronizzazione e l'altra
+- Sincronizzazione anche all'avvio, al ritorno nell'app e ogni 30 secondi
+  (non solo sull'evento "online")
+- Export Excel: prima sincronizza, poi include anche le rilevazioni ancora in coda

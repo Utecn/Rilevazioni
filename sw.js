@@ -1,9 +1,9 @@
 /* ═══════════════════════════════════════
    Service Worker — Rilevazioni PWA
-   v10 — Splash solo al primo avvio, centrato
+   v11 — Coda offline senza doppioni né perdite
 ═══════════════════════════════════════ */
 
-const CACHE = 'rilevazioni-v10';
+const CACHE = 'rilevazioni-v11';
 
 // File locali da pre-cachare all'installazione
 const LOCAL_ASSETS = [

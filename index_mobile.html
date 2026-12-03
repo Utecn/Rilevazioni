@@ -893,6 +893,7 @@ function afterLogin(){
   document.getElementById('projSheetNewBtn').style.display = '';
   document.getElementById('clearBtn').style.display        = (isAdmin||currentUser.role==='project_manager')?'':'none';
   loadContracts();
+  setTimeout(scheduleFlush, 1500); // coda rimasta da un utilizzo precedente
 }
 
 /* ══════════════════════════════════════
@@ -1827,7 +1828,10 @@ async function requestWakeLock(){
 
 // Riacquista sempre quando la pagina torna visibile
 document.addEventListener('visibilitychange', async ()=>{
-  if(document.visibilityState==='visible') await requestWakeLock();
+  if(document.visibilityState==='visible'){
+    await requestWakeLock();
+    scheduleFlush(); // al ritorno nell'app prova a inviare quello che è rimasto in coda
+  }
 });
 
 /* ── AUTO FULLSCREEN all'avvio ── */
@@ -1984,12 +1988,15 @@ async function loadLog(){
     }
   }
   // Aggiungi le rilevazioni in coda offline (non ancora sincronizzate)
-  const offlineQueue = JSON.parse(localStorage.getItem(QUEUE_KEY)||'[]');
+  const offlineQueue = qLoad(QUEUE_KEY);
+  const knownIds = new Set(logEntries.map(e=>e.id));
   const pendingEntries = offlineQueue
-    .filter(item => item.payload.project_id === currentProject.id && (!currentSession || item.payload.session_id === currentSession.id))
+    .map(item => ({...item, payload: resolveIds(item.payload)}))
+    .filter(item => item.payload.project_id === currentProject.id && (!currentSession || item.payload.session_id === resolveIds({session_id:currentSession.id}).session_id))
+    .filter(item => !item.payload.id || !knownIds.has(item.payload.id)) // già arrivata sul server: non mostrarla due volte
     .map(item => ({
       ...item.payload,
-      id: '_offline_'+item.queuedAt,
+      id: '_offline_'+(item.payload.id||item.queuedAt),
       _offline_pending: true,
       sessions: null,
       session_name: null,
@@ -2197,6 +2204,7 @@ async function toggleCard(id){
     c.qty=1;
     toast('✓  '+fmtS(dur)+(savedQty>1?' ×'+savedQty:''));
     const payload = {
+        id:newUuid(), // id generato sul telefono: rende ogni invio ripetibile senza creare doppioni
         project_id:currentProject.id, card_id:c.id, card_name:c.name,
         user_id:currentUser.id, user_name:currentUser.name,
         started_at:c.startedAt, ended_at:endTime.toISOString(), duration_ms:dur,
@@ -2212,29 +2220,27 @@ async function toggleCard(id){
 }
 
 // Salva una rilevazione senza bloccare l'interfaccia.
-// Se la rete manca o non risponde entro 8s, la mette in coda offline (nessun dato perso).
+// Se la rete manca o non risponde in tempo, la mette in coda offline (nessun dato perso).
+// L'id è già fissato nel payload: se il primo invio in realtà era arrivato, la sincronizzazione
+// successiva lo riconosce e non crea un doppione.
 async function saveEntryBackground(payload, c, tempId){
+  const p = resolveIds(payload);
   const fallbackOffline = ()=>{
-    queueOffline(payload);
+    queueOffline(p);
     const i = logEntries.findIndex(e=>e.id===tempId);
-    const pend = {...payload, id:'_offline_'+Date.now(), _offline_pending:true, session_name:null};
+    const pend = {...p, id:'_offline_'+p.id, _offline_pending:true, session_name:null};
     if(i>=0) logEntries[i]=pend; else logEntries.unshift(pend);
     updateFooter();
     toast('📴 Salvato offline — verrà sincronizzato');
+    // Online ma con sessione/processo ancora locali: prova subito a sincronizzare tutto
+    if(navigator.onLine) setTimeout(scheduleFlush, 500);
   };
-  if(!navigator.onLine){ fallbackOffline(); return; }
-  const withTimeout = p => Promise.race([p, new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),8000))]);
+  if(!navigator.onLine || isTempId(p.session_id) || isTempId(p.process_id)){ fallbackOffline(); return; }
   try {
-    let res = await withTimeout(sb.from('log_entries').insert(payload).select().single());
-    // Se fallisce per la colonna quantity inesistente, riprova senza
-    if(res.error && res.error.message && res.error.message.includes('quantity')){
-      const {quantity:_, ...payloadNoQty} = payload;
-      res = await withTimeout(sb.from('log_entries').insert(payloadNoQty).select().single());
-    }
-    if(res.error) throw res.error;
+    const row = await insertEntryIdempotent(p);
     const i = logEntries.findIndex(e=>e.id===tempId);
-    if(i>=0) logEntries[i]=res.data;
-    else if(!logEntries.some(e=>e.id===res.data.id)) logEntries.unshift(res.data);
+    if(i>=0) logEntries[i]=row;
+    else if(!logEntries.some(e=>e.id===row.id)) logEntries.unshift(row);
     updateFooter();
     // Aggiornamento contatore cumulativo: fire-and-forget
     sb.from('cards').update({records:c.records}).eq('id',c.id).then(()=>{},()=>{});
@@ -3142,11 +3148,21 @@ async function doExport(){
   // L'export contiene TUTTE le rilevazioni del progetto (tutte le sessioni), non solo quella corrente
   let all = null;
   if(navigator.onLine){
+    // Prima invia la coda offline, così l'Excel contiene anche le ultime timbrature
+    if(hasPendingQueue()){ showLoading('SINCRONIZZO...'); try{ await flushOfflineQueue(); }catch(e){} hideLoading(); }
     try{
       let {data,error} = await sb.from('log_entries').select('*, sessions(name)').eq('project_id',currentProject.id).order('started_at',{ascending:false}).limit(10000);
       if(error){ ({data,error} = await sb.from('log_entries').select('*').eq('project_id',currentProject.id).order('started_at',{ascending:false}).limit(10000)); }
       if(!error) all = (data||[]).map(r=>({...r, session_name:r.sessions?.name||null}));
     }catch(e){ /* fallback ai soli dati locali */ }
+  }
+  // Rilevazioni ancora in coda su questo telefono: vanno comunque nell'export (senza doppioni)
+  let pendingInExport = 0;
+  if(all){
+    const ids = new Set(all.map(r=>r.id));
+    qLoad(QUEUE_KEY).map(it=>resolveIds(it.payload))
+      .filter(p=>p.project_id===currentProject.id && !(p.id && ids.has(p.id)))
+      .forEach(p=>{ all.push({...p, session_name:'(da sincronizzare)'}); pendingInExport++; });
   }
   let filtered = all ? [...all] : getFilteredLog();
   if(all){
@@ -3179,6 +3195,7 @@ async function doExport(){
   const blob=new Blob([wbArr],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
   const file=new File([blob],fname,{type:blob.type});
   closeSheet('exportOverlay');
+  if(pendingInExport>0) toast('⚠ '+pendingInExport+' rilevazioni non ancora sul server, incluse nel file');
   if(navigator.canShare&&navigator.canShare({files:[file]})){
     try{await navigator.share({title:'Rilevazioni',files:[file]});toast('✓ Condiviso');return;}
     catch(err){if(err.name==='AbortError'){toast('Annullato');return;}}
@@ -3239,137 +3256,242 @@ function dcLoad(key){
   }catch(e){ return null; }
 }
 
-/* ── OFFLINE QUEUE — Rilevazioni (log_entries) ── */
-const QUEUE_KEY = 'rilevazioni_offline_queue';
+/* ══════════════════════════════════════
+   CODA OFFLINE + SINCRONIZZAZIONE
+   Regole che evitano doppioni e perdite:
+   1. ogni rilevazione ha il suo id (uuid) creato sul telefono: reinviarla non crea copie
+   2. una sola sincronizzazione alla volta (lucchetto)
+   3. ogni elemento esce dalla coda solo dopo l'invio riuscito, rileggendo la coda:
+      le timbrature fatte durante la sincronizzazione non vengono sovrascritte
+   4. gli id provvisori di sessioni/processi offline restano ricordati finché servono
+══════════════════════════════════════ */
+const QUEUE_KEY      = 'rilevazioni_offline_queue';
+const PROC_QUEUE_KEY = 'rlv_proc_queue';
+const SESS_QUEUE_KEY = 'rlv_sess_queue';
+const IDMAP_KEY      = 'rlv_id_map';
+const NET_TIMEOUT    = 10000;
+let _flushRunning = false, _flushAgain = false;
 
+function newUuid(){
+  try{ if(window.crypto && crypto.randomUUID) return crypto.randomUUID(); }catch(e){}
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, ch=>{
+    const r = Math.random()*16|0; return (ch==='x' ? r : (r&0x3|0x8)).toString(16);
+  });
+}
+function isTempId(v){ return typeof v==='string' && v.startsWith('tmp_'); }
+function withTimeout(p, ms=NET_TIMEOUT){
+  return Promise.race([p, new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')), ms))]);
+}
+function isNetError(e){
+  const m = String(e && e.message || '');
+  return m==='timeout' || e instanceof TypeError || /fetch|network|load failed/i.test(m);
+}
+
+// Lettura/scrittura code (lettura-modifica-scrittura sempre sincrona: niente sovrascritture)
+function qLoad(key){ try{ return JSON.parse(localStorage.getItem(key)||'[]'); }catch(e){ return []; } }
+function qSave(key, q){ try{ localStorage.setItem(key, JSON.stringify(q)); }catch(e){ console.warn('Salvataggio coda fallito:', e); } }
+function qRemove(key, pred){ qSave(key, qLoad(key).filter(x=>!pred(x))); }
+function hasPendingQueue(){
+  return qLoad(QUEUE_KEY).length>0 || qLoad(SESS_QUEUE_KEY).length>0 || qLoad(PROC_QUEUE_KEY).length>0;
+}
+
+// Mappa id provvisorio → id reale (sessioni e processi creati offline)
+function idMapLoad(){ try{ return JSON.parse(localStorage.getItem(IDMAP_KEY)||'{}'); }catch(e){ return {}; } }
+function idMapAdd(tempId, realId){
+  if(!tempId || !realId) return;
+  const m = idMapLoad(); m[tempId] = realId;
+  try{ localStorage.setItem(IDMAP_KEY, JSON.stringify(m)); }catch(e){}
+}
+function resolveIds(p){
+  const m = idMapLoad(); const o = {...p};
+  if(o.process_id && m[o.process_id]) o.process_id = m[o.process_id];
+  if(o.session_id && m[o.session_id]) o.session_id = m[o.session_id];
+  return o;
+}
+
+/* ── Coda rilevazioni ── */
 function queueOffline(payload){
   try {
-    const q = JSON.parse(localStorage.getItem(QUEUE_KEY)||'[]');
-    q.push({payload, queuedAt: new Date().toISOString()});
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(q));
+    const p = {...payload};
+    if(!p.id) p.id = newUuid();
+    const q = qLoad(QUEUE_KEY);
+    if(q.some(it=>it.payload && it.payload.id===p.id)) return; // già in coda
+    q.push({payload:p, queuedAt:new Date().toISOString()});
+    qSave(QUEUE_KEY, q);
+    if(_flushRunning) _flushAgain = true; // sincronizzazione in corso: la prende nello stesso giro
   } catch(e){ console.warn('Queue offline fallita:', e); }
 }
 
-/* ── OFFLINE QUEUE — Processi ── */
-const PROC_QUEUE_KEY = 'rlv_proc_queue';
+// Inserimento ripetibile: se l'id esiste già (primo invio arrivato ma risposta persa) è un successo.
+async function insertEntryIdempotent(payload){
+  let res = await withTimeout(sb.from('log_entries').insert(payload).select().single());
+  // Se fallisce per la colonna quantity inesistente, riprova senza
+  if(res.error && res.error.message && res.error.message.includes('quantity')){
+    const {quantity:_, ...noQty} = payload;
+    res = await withTimeout(sb.from('log_entries').insert(noQty).select().single());
+  }
+  if(res.error){
+    if(res.error.code==='23505'){
+      const ex = await withTimeout(sb.from('log_entries').select('*').eq('id', payload.id).maybeSingle());
+      return ex.data || {...payload};
+    }
+    throw res.error;
+  }
+  return res.data;
+}
 
+/* ── Coda processi ── */
 function queueOfflineProcess(payload){
   try {
-    const q = JSON.parse(localStorage.getItem(PROC_QUEUE_KEY)||'[]');
+    const q = qLoad(PROC_QUEUE_KEY);
     const tempId = 'tmp_proc_'+Date.now()+'_'+Math.random().toString(36).slice(2,7);
-    q.push({payload, tempId, queuedAt: new Date().toISOString()});
-    localStorage.setItem(PROC_QUEUE_KEY, JSON.stringify(q));
+    q.push({payload:{...payload, id:newUuid()}, tempId, queuedAt:new Date().toISOString()});
+    qSave(PROC_QUEUE_KEY, q);
     return tempId;
   } catch(e){ console.warn('Process queue failed:', e); return null; }
 }
 
 async function flushOfflineProcessQueue(){
-  try {
-    const q = JSON.parse(localStorage.getItem(PROC_QUEUE_KEY)||'[]');
-    if(!q.length) return {};
-    const failed = [];
-    const tempToReal = {};
-    for(const item of q){
-      try {
-        const {data, error} = await sb.from('processes').insert(item.payload).select().single();
-        if(error) throw error;
-        tempToReal[item.tempId] = data.id;
-        // Aggiorna cache processi del progetto
-        const cKey = 'processes_'+item.payload.project_id;
-        const cached = dcLoad(cKey)||[];
-        const withoutTemp = cached.filter(p=>p.id!==item.tempId);
-        withoutTemp.push(data);
-        dcSave(cKey, withoutTemp);
-      } catch(e){ failed.push(item); }
-    }
-    localStorage.setItem(PROC_QUEUE_KEY, JSON.stringify(failed));
-    const synced = q.length - failed.length;
-    if(synced > 0) toast('✓ '+synced+' process'+(synced===1?'o':'i')+' sincronizzat'+(synced===1?'o':'i'));
-    return tempToReal;
-  } catch(e){ console.warn('Flush process queue failed:', e); return {}; }
+  const q = qLoad(PROC_QUEUE_KEY);
+  let synced = 0;
+  for(const item of q){
+    try {
+      let data = null;
+      const {data:d, error} = await withTimeout(sb.from('processes').insert(item.payload).select().single());
+      if(error){
+        if(error.code==='23505' && item.payload.id) data = {...item.payload};
+        else throw error;
+      } else data = d;
+      idMapAdd(item.tempId, data.id);
+      qRemove(PROC_QUEUE_KEY, x=>x.tempId===item.tempId);
+      synced++;
+      // Aggiorna cache processi del progetto
+      const cKey = 'processes_'+item.payload.project_id;
+      const cached = (dcLoad(cKey)||[]).filter(p=>p.id!==item.tempId && p.id!==data.id);
+      cached.push(data);
+      dcSave(cKey, cached);
+    } catch(e){ if(isNetError(e)) break; }
+  }
+  if(synced > 0) toast('✓ '+synced+' process'+(synced===1?'o':'i')+' sincronizzat'+(synced===1?'o':'i'));
 }
 
-/* ── OFFLINE QUEUE — Sessioni ── */
-const SESS_QUEUE_KEY = 'rlv_sess_queue';
-
+/* ── Coda sessioni ── */
 function queueOfflineSession(payload, tempId){
   try {
-    const q = JSON.parse(localStorage.getItem(SESS_QUEUE_KEY)||'[]');
-    q.push({payload, tempId, queuedAt: new Date().toISOString()});
-    localStorage.setItem(SESS_QUEUE_KEY, JSON.stringify(q));
+    const q = qLoad(SESS_QUEUE_KEY);
+    q.push({payload:{...payload, id:newUuid()}, tempId, queuedAt:new Date().toISOString()});
+    qSave(SESS_QUEUE_KEY, q);
   } catch(e){ console.warn('Session queue failed:', e); }
 }
 
-async function flushOfflineSessionQueue(tempToRealProcess={}){
-  try {
-    const q = JSON.parse(localStorage.getItem(SESS_QUEUE_KEY)||'[]');
-    if(!q.length) return {};
-    const failed = [];
-    const tempToReal = {};
-    for(const item of q){
-      try {
-        const payload = {...item.payload};
-        // Risolvi temp process_id se è stato sincronizzato ora
-        if(payload.process_id && tempToRealProcess[payload.process_id])
-          payload.process_id = tempToRealProcess[payload.process_id];
-        // Non sincronizzare se il process_id è ancora temporaneo
-        if(String(payload.process_id).startsWith('tmp_')){ failed.push(item); continue; }
-        const {data, error} = await sb.from('sessions').insert(payload).select().single();
-        if(error) throw error;
-        tempToReal[item.tempId] = data.id;
-      } catch(e){ failed.push(item); }
+async function flushOfflineSessionQueue(){
+  const q = qLoad(SESS_QUEUE_KEY);
+  for(const item of q){
+    try {
+      const payload = resolveIds(item.payload);
+      // Il processo è ancora solo sul telefono: riprova al prossimo giro
+      if(isTempId(payload.process_id)) continue;
+      let data = null;
+      const {data:d, error} = await withTimeout(sb.from('sessions').insert(payload).select().single());
+      if(error){
+        if(error.code==='23505' && payload.id) data = {...payload};
+        else throw error;
+      } else data = d;
+      idMapAdd(item.tempId, data.id);
+      qRemove(SESS_QUEUE_KEY, x=>x.tempId===item.tempId);
+    } catch(e){ if(isNetError(e)) break; }
+  }
+}
+
+/* ── Coda rilevazioni: invio ── */
+async function flushEntryQueue(){
+  const q = qLoad(QUEUE_KEY);
+  if(!q.length) return {synced:0, left:0};
+  let synced = 0;
+  for(const item of q){
+    const key = item.payload.id || item.queuedAt;
+    const sameItem = x => (x.payload.id || x.queuedAt) === key;
+    try {
+      const payload = resolveIds(item.payload);
+      // Sessione o processo non ancora sul server: riprova al prossimo giro
+      if(isTempId(payload.session_id) || isTempId(payload.process_id)) continue;
+
+      let row = null;
+      if(!payload.id){
+        // Elemento messo in coda dalla versione precedente (senza id):
+        // controlla se è già arrivato sul server prima di reinviarlo
+        const {data:ex, error:exErr} = await withTimeout(
+          sb.from('log_entries').select('*')
+            .eq('user_id', payload.user_id).eq('card_id', payload.card_id)
+            .eq('started_at', payload.started_at).limit(1));
+        if(exErr) throw exErr;
+        if(ex && ex.length) row = ex[0];
+        else { payload.id = newUuid(); row = await insertEntryIdempotent(payload); }
+      } else {
+        row = await insertEntryIdempotent(payload);
+      }
+
+      qRemove(QUEUE_KEY, sameItem); // esce dalla coda solo adesso
+      synced++;
+
+      // Vista: togli la copia "in attesa" e mostra quella definitiva
+      logEntries = logEntries.filter(e=>!(e._offline_pending && e.started_at===payload.started_at && e.card_id===payload.card_id));
+      const curSess = currentSession ? resolveIds({session_id:currentSession.id}).session_id : null;
+      if(payload.project_id===currentProject?.id && (!currentSession || payload.session_id===curSess)
+         && !logEntries.some(e=>e.id===row.id)){
+        logEntries.unshift(row);
+      }
+    } catch(e){
+      console.warn('Sync rilevazione fallita:', e && e.message);
+      if(isNetError(e)) break; // rete debole: inutile insistere ora, riprova più tardi
     }
-    localStorage.setItem(SESS_QUEUE_KEY, JSON.stringify(failed));
-    return tempToReal;
-  } catch(e){ console.warn('Flush session queue failed:', e); return {}; }
+  }
+  return {synced, left: qLoad(QUEUE_KEY).length};
 }
 
 /* ── FLUSH COMPLETO — ordine: processi → sessioni → rilevazioni ── */
-async function flushOfflineQueue(){
-  // 1. Processi
-  const tempToRealProcess = await flushOfflineProcessQueue();
-  // 2. Sessioni
-  const tempToRealSession = await flushOfflineSessionQueue(tempToRealProcess);
-
-  // 3. Rilevazioni (log_entries)
+async function flushOfflineQueue(quiet=false){
+  if(_flushRunning){ _flushAgain = true; return; } // già in corso: niente invii in parallelo
+  _flushRunning = true;
+  let tot = 0, left = 0;
   try {
-    const q = JSON.parse(localStorage.getItem(QUEUE_KEY)||'[]');
-    if(!q.length) return;
-    const failed = [];
-    for(const item of q){
-      try {
-        let payload = {...item.payload};
-        // Risolvi temp IDs
-        if(payload.process_id && tempToRealProcess[payload.process_id])
-          payload.process_id = tempToRealProcess[payload.process_id];
-        if(payload.session_id && tempToRealSession[payload.session_id])
-          payload.session_id = tempToRealSession[payload.session_id];
-        let res = await sb.from('log_entries').insert(payload).select().single();
-        if(res.error && res.error.message?.includes('quantity')){
-          const {quantity:_, ...noQty} = payload;
-          res = await sb.from('log_entries').insert(noQty).select().single();
-        }
-        if(res.error) throw res.error;
-        // Rimuovi la copia pending già visibile (evita conteggi doppi)
-        logEntries = logEntries.filter(e=>!(e._offline_pending && e.started_at===payload.started_at && e.card_id===payload.card_id));
-        // Aggiungi alla vista solo se appartiene alla sessione/progetto correnti
-        if(payload.project_id===currentProject?.id && (!currentSession || payload.session_id===currentSession.id)){
-          logEntries.unshift(res.data);
-        }
-      } catch(e){ failed.push(item); }
+    do {
+      _flushAgain = false;
+      await flushOfflineProcessQueue();
+      await flushOfflineSessionQueue();
+      const r = await flushEntryQueue();
+      tot += r.synced; left = r.left;
+    } while(_flushAgain && navigator.onLine);
+
+    // Se stiamo lavorando in una sessione/processo nati offline, passa agli id reali
+    const m = idMapLoad();
+    if(currentSession && m[currentSession.id]){
+      const realId = m[currentSession.id];
+      logEntries.forEach(e=>{ if(e.session_id===currentSession.id) e.session_id = realId; });
+      currentSession = {...currentSession, id:realId, _offline_pending:false};
     }
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(failed));
-    const synced = q.length - failed.length;
-    if(synced > 0){ toast('✓ '+synced+' timbratur'+(synced===1?'a sincronizzata':'e sincronizzate')); updateFooter(); }
-    if(failed.length > 0){ toast('⚠ '+failed.length+' timbrature non sincronizzate'); }
-  } catch(e){ console.warn('Flush queue fallita:', e); }
+    if(currentProcess && m[currentProcess.id]) currentProcess = {...currentProcess, id:m[currentProcess.id]};
+  } catch(e){
+    console.warn('Flush queue fallita:', e);
+  } finally {
+    _flushRunning = false;
+  }
+  if(tot > 0){ toast('✓ '+tot+' timbratur'+(tot===1?'a sincronizzata':'e sincronizzate')); updateFooter(); }
+  else if(left > 0 && navigator.onLine && !quiet){ toast('⚠ '+left+' timbrature in attesa di rete'); }
 }
+
+function scheduleFlush(quiet=false){
+  if(currentUser && navigator.onLine && hasPendingQueue()) flushOfflineQueue(quiet);
+}
+// Riprova periodica: il segnale può tornare senza che il telefono lanci l'evento "online"
+setInterval(()=>scheduleFlush(true), 30000);
 
 window.addEventListener('online', async ()=>{
   document.getElementById('offlineBanner')?.classList.remove('show');
   // Rinnova la sessione auth (dopo un avvio offline il token può essere scaduto)
   try{ await sb.auth.getSession(); }catch(e){ console.warn('Refresh sessione fallito:', e.message); }
-  if(currentUser) flushOfflineQueue();
+  // Piccola attesa: con segnale ballerino l'evento "online" arriva a raffiche
+  setTimeout(scheduleFlush, 1500);
 });
 window.addEventListener('offline', ()=>{
   document.getElementById('offlineBanner')?.classList.add('show');
